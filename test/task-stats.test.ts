@@ -117,47 +117,30 @@ describe("cache hit ratio", () => {
 });
 
 describe("output token rate", () => {
-  it("calculates average output tokens per second from a completed duration", () => {
+  it("divides only timed output by its matching seconds", () => {
     const stats = {
-      startedAt: 1_700_000_000_000,
-      completedAt: 1_700_000_065_000,
-      durationMs: 65_000,
-      outputTokens: 400,
+      startedAt: 0, durationMs: 360_000, activeDurationMs: 200_000,
+      outputTokens: 400, outputTiming: { tokens: 400, durationMs: 8000, source: "provider" as const },
     };
-
-    expect(calculateOutputTokenRate(stats)).toBeCloseTo(400 / 65);
-    expect(formatOutputTokenRate(stats)).toBe("6.2 tok/s");
-    expect(formatCompactOutputTokenRate(stats)).toBe("6.2 t/s");
+    expect(calculateOutputTokenRate(stats)).toBe(50);
+    expect(formatOutputTokenRate(stats)).toBe("50.0 tok/s");
+    expect(formatCompactOutputTokenRate(stats)).toBe("50.0 t/s");
   });
 
-  it("uses accumulated active agent time instead of wall-clock duration", () => {
-    const stats = {
-      startedAt: 1_700_000_000_000,
-      completedAt: 1_700_000_065_000,
-      durationMs: 65_000,
-      activeDurationMs: 20_000,
-      outputTokens: 400,
-    };
-
-    expect(calculateOutputTokenRate(stats)).toBe(20);
-    expect(formatOutputTokenRate(stats)).toBe("20.0 tok/s");
-    expect(formatCompactOutputTokenRate(stats)).toBe("20.0 t/s");
-  });
-
-  it("derives live duration from the start time", () => {
-    const stats = { startedAt: 10_000, outputTokens: 250 };
-
-    expect(calculateOutputTokenRate(stats, 15_000)).toBe(50);
-    expect(formatOutputTokenRate(stats, 15_000)).toBe("50.0 tok/s");
+  it("labels estimates and partial coverage without mixing in untimed tokens", () => {
+    const stats = { outputTokens: 500, outputTiming: { tokens: 100, durationMs: 3000, source: "mixed" as const } };
+    expect(formatOutputTokenRate(stats)).toBe("≈33.3 tok/s (mixed, 100/500 output tokens timed)");
+    expect(formatCompactOutputTokenRate(stats)).toBe("≈33.3 t/s*");
   });
 
   it.each([
-    { startedAt: 10_000, outputTokens: 0 },
-    { startedAt: 10_000, durationMs: 0, outputTokens: 100 },
-    { startedAt: 10_000, durationMs: -1, outputTokens: 100 },
-    { startedAt: 10_000, durationMs: 1000, outputTokens: Number.NaN },
-  ])("omits unavailable or invalid rates for %j", (stats) => {
-    expect(calculateOutputTokenRate(stats, 10_000)).toBeUndefined();
-    expect(formatOutputTokenRate(stats, 10_000)).toBeUndefined();
+    { startedAt: 1000, durationMs: 1000, activeDurationMs: 500, outputTokens: 250 },
+    { outputTokens: 250, outputTiming: { tokens: 250, durationMs: 0, source: "request" as const } },
+    { outputTokens: 250, outputTiming: { tokens: Number.NaN, durationMs: 500, source: "stream" as const } },
+    { outputTokens: 2, outputTiming: { tokens: 250, durationMs: 500, source: "provider" as const } },
+  ])("omits untimed or invalid rates for %j", stats => {
+    expect(calculateOutputTokenRate(stats)).toBeUndefined();
+    expect(formatOutputTokenRate(stats)).toBeUndefined();
+    expect(formatCompactOutputTokenRate(stats)).toBeUndefined();
   });
 });

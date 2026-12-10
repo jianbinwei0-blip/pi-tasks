@@ -16,12 +16,14 @@ describe("inclusive task execution statistics", () => {
       executionStats: {
         startedAt: 1000, completedAt: 101_000, durationMs: 100_000, activeDurationMs: 10_000,
         inputTokens: 100, outputTokens: 100, totalTokens: 1200, costUsd: 1,
+        outputTiming: { tokens: 100, durationMs: 5000, source: "provider" },
       },
     });
     store.createSubtask("1", "Child", "", undefined, {
       executionStats: {
         startedAt: 2000, durationMs: 20_000,
         inputTokens: 100, outputTokens: 200, cacheReadTokens: 600, cacheWriteTokens: 200, costUsd: 2,
+        outputTiming: { tokens: 150, durationMs: 15_000, source: "stream" },
       },
     });
     store.createSubtask("1.1", "Grandchild", "", undefined, {
@@ -37,11 +39,13 @@ describe("inclusive task execution statistics", () => {
       startedAt: 1000, completedAt: 101_000, durationMs: 100_000, activeDurationMs: 60_000,
       inputTokens: 300, outputTokens: 900, cacheReadTokens: 600, cacheWriteTokens: 200,
       totalTokens: 3000, costUsd: 3, legacyUsageOverlap: true,
+      outputTiming: { tokens: 250, durationMs: 20_000, source: "mixed" },
     });
     expect(reports.get("1.1")?.totalTokens).toBe(1800);
     expect(reports.get("1.1.1")?.totalTokens).toBe(700);
     expect(calculateCacheHitRatio(reports.get("1")!)).toBeCloseTo(600 / 1100);
-    expect(calculateOutputTokenRate(reports.get("1")!)).toBe(15);
+    expect(calculateOutputTokenRate(reports.get("1")!)).toBe(12.5);
+    expect(calculateOutputTokenRate(reports.get("1.1.1")!)).toBeUndefined();
     expect(reports.get("2")?.totalTokens).toBe(1_000_000);
   });
 

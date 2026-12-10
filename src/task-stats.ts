@@ -1,4 +1,6 @@
+import { mergeOutputTiming } from "./output-timing.js";
 import {
+  isOutputTiming,
   isTaskExecutionStats,
   type Task,
   type TaskExecutionStats,
@@ -89,6 +91,7 @@ export function aggregateTaskExecutionStats(
       for (const key of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "costUsd"] as const) {
         if (own[key] !== undefined) report[key] = (report[key] ?? 0) + Math.max(0, own[key]);
       }
+      if (own.outputTiming) report.outputTiming = mergeOutputTiming(report.outputTiming, own.outputTiming);
       if (hasLegacyTaskUsage(own)) {
         const count = (legacyRecords.get(target.id) ?? 0) + 1;
         legacyRecords.set(target.id, count);
@@ -155,10 +158,7 @@ export function foregroundTaskIds(tasks: Task[], activeTaskIds: ReadonlySet<stri
   return candidates.filter(task => !ancestors.has(task.id)).map(task => task.id);
 }
 
-export type OutputTokenRateStats = Pick<
-  TaskExecutionStats,
-  "startedAt" | "completedAt" | "durationMs" | "activeDurationMs" | "outputTokens"
->;
+export type OutputTokenRateStats = Pick<TaskExecutionStats, "outputTiming" | "outputTokens">;
 
 export type TotalTokenStats = Pick<
   TaskExecutionStats,
@@ -269,46 +269,32 @@ export function formatCompactCacheHitRatio(stats: CacheHitRatioStats): string | 
   return ratio === undefined ? undefined : `⨀${formatTokenStatDecimal(ratio * 100)}%`;
 }
 
-/**
- * Calculate average output-token throughput across accumulated active agent time.
- * Legacy stats without an active duration fall back to their wall-clock execution window.
- * Returns undefined until both output usage and a positive duration are available.
- */
-export function calculateOutputTokenRate(
-  stats: OutputTokenRateStats,
-  nowMs = Date.now(),
-): number | undefined {
-  const outputTokens = stats.outputTokens ?? 0;
-  const durationMs = stats.activeDurationMs
-    ?? stats.durationMs
-    ?? (stats.completedAt ?? nowMs) - stats.startedAt;
-  if (
-    !Number.isFinite(outputTokens) ||
-    outputTokens <= 0 ||
-    !Number.isFinite(durationMs) ||
-    durationMs <= 0
-  ) {
-    return undefined;
-  }
-
-  const rate = outputTokens / (durationMs / 1000);
+/** Divide only matched output tokens by their measured seconds; no task-clock fallback. */
+export function calculateOutputTokenRate({ outputTiming, outputTokens }: OutputTokenRateStats): number | undefined {
+  if (!isOutputTiming(outputTiming) || outputTokens === undefined || !Number.isFinite(outputTokens)
+    || outputTiming.tokens > outputTokens) return undefined;
+  const rate = outputTiming.tokens / (outputTiming.durationMs / 1000);
   return Number.isFinite(rate) && rate > 0 ? rate : undefined;
 }
 
-/** Format average output-token throughput with one decimal place. */
-export function formatOutputTokenRate(
-  stats: OutputTokenRateStats,
-  nowMs = Date.now(),
-): string | undefined {
-  const rate = calculateOutputTokenRate(stats, nowMs);
-  return rate === undefined ? undefined : `${formatTokenStatDecimal(rate)} tok/s`;
+function formatRate(stats: OutputTokenRateStats, compact: boolean): string | undefined {
+  const rate = calculateOutputTokenRate(stats);
+  const timing = stats.outputTiming;
+  if (rate === undefined || !timing) return undefined;
+  const estimated = timing.source !== "provider";
+  const partial = timing.tokens !== stats.outputTokens;
+  const value = `${estimated ? "≈" : ""}${formatTokenStatDecimal(rate)}`;
+  if (compact) return `${value} t/s${partial ? "*" : ""}`;
+  const notes: string[] = [];
+  if (estimated) notes.push(timing.source);
+  if (partial) notes.push(`${timing.tokens}/${stats.outputTokens} output tokens timed`);
+  return `${value} tok/s${notes.length ? ` (${notes.join(", ")})` : ""}`;
 }
 
-/** Format output-token throughput for the compact widget. */
-export function formatCompactOutputTokenRate(
-  stats: OutputTokenRateStats,
-  nowMs = Date.now(),
-): string | undefined {
-  const rate = calculateOutputTokenRate(stats, nowMs);
-  return rate === undefined ? undefined : `${formatTokenStatDecimal(rate)} t/s`;
+export function formatOutputTokenRate(stats: OutputTokenRateStats): string | undefined {
+  return formatRate(stats, false);
+}
+
+export function formatCompactOutputTokenRate(stats: OutputTokenRateStats): string | undefined {
+  return formatRate(stats, true);
 }

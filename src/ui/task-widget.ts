@@ -9,6 +9,7 @@
  */
 
 import { truncateToWidth } from "@earendil-works/pi-tui";
+import { mergeOutputTiming } from "../output-timing.js";
 import {
   aggregateTaskExecutionStats,
   calculateTotalTokens,
@@ -27,7 +28,9 @@ import type { TasksConfig } from "../tasks-config.js";
 import {
   type CompletedTaskExecutionStats,
   isCompletedTaskExecutionStats,
+  isOutputTiming,
   isTaskExecutionStats,
+  type OutputTiming,
   type Task,
   type TaskExecutionStats,
   type TaskProgress,
@@ -153,6 +156,7 @@ export interface TaskMetrics {
   workSpan?: { phase: TaskWorkPhase; startedAt: number };
   inputTokens: number;
   outputTokens: number;
+  outputTiming?: OutputTiming;
   cacheReadTokens: number;
   cacheWriteTokens: number;
   totalTokens: number;
@@ -201,7 +205,7 @@ function formatWidgetStats(
 
   const statGroups = [timeline];
   if (tokenParts.length > 0) statGroups.push(tokenParts.join(" "));
-  const tokenRate = formatCompactOutputTokenRate(stats, now);
+  const tokenRate = formatCompactOutputTokenRate(stats);
   if (tokenRate) statGroups.push(tokenRate);
   if (stats.costUsd !== undefined && (stats.completedAt !== undefined || stats.costUsd > 0)) {
     statGroups.push(formatCostUsd(stats.costUsd));
@@ -339,6 +343,7 @@ export class TaskWidget {
       activeDurationMs: this.initialActiveDurationMs(existingStats, now),
       activityShare: 0,
       continuousActivity: Boolean(task.metadata?.agentId),
+      outputTiming: existingStats?.outputTiming,
       workTiming: existingStats?.workTiming,
       inputTokens: existingStats?.inputTokens ?? 0,
       outputTokens: existingStats?.outputTokens ?? 0,
@@ -384,6 +389,7 @@ export class TaskWidget {
       ...(metrics.usageAttribution ? { usageAttribution: metrics.usageAttribution } : {}),
       startedAt: metrics.startedAt,
       activeDurationMs: this.currentActiveDurationMs(metrics, now),
+      ...(metrics.outputTiming && { outputTiming: metrics.outputTiming }),
       ...(workTiming ? { workTiming } : {}),
       inputTokens: metrics.inputTokens,
       outputTokens: metrics.outputTokens,
@@ -440,7 +446,7 @@ export class TaskWidget {
     }
   }
 
-  /** Low-level run boundaries still determine allocated time for token throughput. */
+  /** Track allocated agent time independently of response timing and wall-clock work. */
   setAgentActive(active: boolean) {
     if (this.agentActive === active) return;
     this.agentActive = active;
@@ -503,6 +509,7 @@ export class TaskWidget {
         completedAt,
         durationMs: Math.max(0, completedAt - startedAt),
         activeDurationMs: this.currentActiveDurationMs(metrics, completedAt),
+        ...(metrics.outputTiming && { outputTiming: metrics.outputTiming }),
         ...(workTiming ? { workTiming } : {}),
         inputTokens: metrics.inputTokens,
         outputTokens: metrics.outputTokens,
@@ -638,16 +645,15 @@ export class TaskWidget {
     this.update();
   }
 
-  /** Allocate one foreground turn across active leaves, counting every token once. */
-  addTokenUsage(
-    inputTokens: number,
-    outputTokens: number,
-    costUsd = 0,
-    totalTokens = inputTokens + outputTokens,
-    cacheReadTokens = 0,
-    cacheWriteTokens = 0,
-  ) {
+  /** Allocate a finalized response's usage and matched time to the same foreground leaves. */
+  addTokenUsage({
+    inputTokens = 0, outputTokens = 0, costUsd = 0, totalTokens = inputTokens + outputTokens,
+    cacheReadTokens = 0, cacheWriteTokens = 0, outputTiming,
+  }: Pick<TaskExecutionStats, "inputTokens" | "outputTokens" | "costUsd" | "totalTokens"
+    | "cacheReadTokens" | "cacheWriteTokens" | "outputTiming">) {
+    if (this.activeTaskIds.size === 0) return;
     const ids = foregroundTaskIds(this.store.list(), this.activeTaskIds).filter(id => this.metrics.has(id));
+    const measured = isOutputTiming(outputTiming) && outputTiming.tokens <= outputTokens ? outputTiming : undefined;
     for (const [index, id] of ids.entries()) {
       // Keep integer token counts and distribute remainders deterministically.
       const share = (tokens: number) => {
@@ -657,6 +663,14 @@ export class TaskWidget {
       const m = this.metrics.get(id)!;
       m.inputTokens += share(inputTokens);
       m.outputTokens += share(outputTokens);
+      if (measured) {
+        const tokens = share(measured.tokens);
+        if (tokens > 0) {
+          m.outputTiming = mergeOutputTiming(m.outputTiming, {
+            tokens, durationMs: measured.durationMs * (tokens / measured.tokens), source: measured.source,
+          });
+        }
+      }
       m.cacheReadTokens += share(cacheReadTokens);
       m.cacheWriteTokens += share(cacheWriteTokens);
       m.totalTokens += share(totalTokens);
@@ -829,7 +843,7 @@ export class TaskWidget {
   }
 
   dispose() {
-    if (this.measureWorkTime) this.flushMetrics(this.activeTaskIds);
+    this.flushMetrics(this.activeTaskIds);
     this.foregroundWorkPhase = undefined;
     this.agentActive = false;
     if (this.widgetInterval) {

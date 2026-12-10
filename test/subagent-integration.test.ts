@@ -659,7 +659,7 @@ describe("Standalone operation (no subagents extension)", () => {
     expect(result.content[0].text).toContain("#2");
   });
 
-  it("TaskList shows task cost, total tokens, cache ratio, and output rate", async () => {
+  it("TaskList shows legacy usage and cost without inferring a rate from task duration", async () => {
     await mock.executeTool("TaskCreate", { subject: "Costed", description: "desc" });
     await mock.executeTool("TaskUpdate", {
       taskId: "1",
@@ -680,8 +680,9 @@ describe("Standalone operation (no subagents extension)", () => {
 
     const result = await mock.executeTool("TaskList", {});
     expect(result.content[0].text).toContain(
-      "#1 [pending] Costed [$0.01] [4.4k tok] [60.0% cache hit] [6.2 tok/s]",
+      "#1 [pending] Costed [$0.01] [4.4k tok] [60.0% cache hit]",
     );
+    expect(result.content[0].text).not.toContain("tok/s");
   });
 
   it("/tasks picker shows the cache ratio", async () => {
@@ -767,17 +768,17 @@ describe("Standalone operation (no subagents extension)", () => {
     expect(result.content[0].text).toContain("↓ 400");
     expect(result.content[0].text).toContain("4.4k tok");
     expect(result.content[0].text).toContain("60.0% cache hit");
-    expect(result.content[0].text).toContain("6.2 tok/s");
+    expect(result.content[0].text).not.toContain("tok/s");
     expect(result.content[0].text).toContain("$0.01");
     expect(result.content[0].text).toContain('Metadata: {"note":"kept"}');
     expect(result.content[0].text).not.toContain('"executionStats"');
   });
 
-  it("turn_end usage cost is persisted into completed task stats", async () => {
+  it("assistant message usage is persisted even without timing", async () => {
     await mock.executeTool("TaskCreate", { subject: "Live cost", description: "desc" });
     await mock.executeTool("TaskUpdate", { taskId: "1", status: "in_progress" });
 
-    await mock.fireLifecycle("turn_end", {
+    await mock.fireLifecycle("message_end", {
       message: {
         role: "assistant",
         usage: {
@@ -800,42 +801,35 @@ describe("Standalone operation (no subagents extension)", () => {
     expect(result.content[0].text).toContain("$0.01");
   });
 
-  it("excludes the wait between foreground agent runs from output-token rate", async () => {
-    let now = Date.parse("2026-04-13T15:04:00Z");
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-
+  it("does not charge a tool or the wait between prompts to model time", async () => {
+    vi.useFakeTimers();
     try {
       await mock.fireLifecycle("agent_start", {});
       await mock.executeTool("TaskCreate", { subject: "Multi-prompt", description: "desc" });
       await mock.executeTool("TaskUpdate", { taskId: "1", status: "in_progress" });
+      const message = { role: "assistant", usage: { input: 0, output: 100 }, durationMs: 2000 };
+      vi.advanceTimersByTime(2000);
+      await mock.fireLifecycle("message_end", { message });
+      const detail = async () => (await mock.executeTool("TaskGet", { taskId: "1" })).content[0].text;
+      expect(await detail()).toContain("≈50.0 tok/s (request)");
 
-      now += 10_000;
-      await mock.fireLifecycle("turn_end", {
-        message: {
-          role: "assistant",
-          usage: { input: 0, output: 100, totalTokens: 100 },
-        },
-      });
+      vi.advanceTimersByTime(60_000); // A build tool runs, then Pi delivers turn_end.
+      await mock.fireLifecycle("turn_end", { message });
+      expect(await detail()).toContain("↓ 100 · 100 tok · ≈50.0 tok/s (request)");
       await mock.fireLifecycle("agent_end", { messages: [] });
-
-      now += 50_000;
+      vi.advanceTimersByTime(50_000);
       await mock.fireLifecycle("agent_start", {});
-      now += 10_000;
-      await mock.fireLifecycle("turn_end", {
-        message: {
-          role: "assistant",
-          usage: { input: 0, output: 100, totalTokens: 100 },
-        },
-      });
+      vi.advanceTimersByTime(3000);
+      await mock.fireLifecycle("message_end", { message: { ...message, durationMs: 3000 } });
+      // The assistant's tool call completes the task before its turn ends.
       await mock.executeTool("TaskUpdate", { taskId: "1", status: "completed" });
-      await mock.fireLifecycle("agent_end", { messages: [] });
-
-      const result = await mock.executeTool("TaskGet", { taskId: "1" });
-      expect(result.content[0].text).toContain("1m 10s");
-      expect(result.content[0].text).toContain("10.0 tok/s");
-      expect(result.content[0].text).not.toContain("2.9 tok/s");
+      await mock.fireLifecycle("turn_end", { message });
+      const result = await detail();
+      expect(result).toContain("1m 55s");
+      expect(result).toContain("↓ 200 · 200 tok · ≈40.0 tok/s (request)");
     } finally {
-      nowSpy.mockRestore();
+      await mock.fireLifecycle("session_shutdown");
+      vi.useRealTimers();
     }
   });
 
@@ -934,6 +928,7 @@ describe("Hierarchical execution reports", () => {
         executionStats: {
           ...attribution, startedAt: Date.now() - 60_000, completedAt: Date.now(), durationMs: 60_000,
           activeDurationMs: 10_000, inputTokens: 100, outputTokens: 100, totalTokens: 200, costUsd: 1,
+          outputTiming: { tokens: 100, durationMs: 3000, source: "provider" },
         }, note: "keep me",
       },
     });
@@ -942,7 +937,7 @@ describe("Hierarchical execution reports", () => {
         executionStats: {
           ...attribution, startedAt: Date.now() - 20_000, completedAt: Date.now(), durationMs: 20_000,
           activeDurationMs: 20_000, inputTokens: 50, outputTokens: 200, cacheReadTokens: 450,
-          totalTokens: 700, costUsd: 2,
+          totalTokens: 700, costUsd: 2, outputTiming: { tokens: 200, durationMs: 9000, source: "provider" },
         },
       },
     });
@@ -950,17 +945,17 @@ describe("Hierarchical execution reports", () => {
     await mock.executeTool("TaskUpdate", { taskId: "1", status: "completed" });
 
     const list = (await mock.executeTool("TaskList", {})).content[0].text;
-    expect(list).toContain("#1 [completed] Parent [$3.00] [900 tok] [75.0% cache hit] [10.0 tok/s]");
+    expect(list).toContain("#1 [completed] Parent [$3.00] [900 tok] [75.0% cache hit] [25.0 tok/s]");
     expect(list.includes("legacy overlap possible")).toBe(accounting === "legacy");
     const detail = (await mock.executeTool("TaskGet", { taskId: "1" })).content[0].text;
-    expect(detail).toContain("↑ 150 · ↓ 300 · 900 tok · 75.0% cache hit · 10.0 tok/s · $3.00");
+    expect(detail).toContain("↑ 150 · ↓ 300 · 900 tok · 75.0% cache hit · 25.0 tok/s · $3.00");
     expect(detail).toContain('Metadata: {"note":"keep me"}');
     expect(detail).not.toContain('"executionStats"');
     expect(detail.includes("legacy overlap possible")).toBe(accounting === "legacy");
 
     const select = vi.fn().mockResolvedValueOnce("View all tasks (2)")
       .mockImplementationOnce(async (_title, choices: string[]) => {
-        expect(choices[0]).toContain("Parent · $3.00 · 900 tok · 75.0% cache hit · 10.0 tok/s");
+        expect(choices[0]).toContain("Parent · $3.00 · 900 tok · 75.0% cache hit · 25.0 tok/s");
         expect(choices[0].includes("legacy overlap possible")).toBe(accounting === "legacy");
         return undefined;
       });
@@ -968,7 +963,7 @@ describe("Hierarchical execution reports", () => {
     const factory = ctx.ui.setWidget.mock.calls.find(([, content]) => typeof content === "function")?.[1];
     const theme = { fg: (_: string, text: string) => text, bold: (s: string) => s, strikethrough: (s: string) => s };
     const lines = factory({ terminal: { columns: 240 }, requestRender() {} }, theme).render();
-    expect(lines[1]).toContain("↑150 ↓300 Σ900 ⨀75.0% · 10.0 t/s · $3.00");
+    expect(lines[1]).toContain("↑150 ↓300 Σ900 ⨀75.0% · 25.0 t/s · $3.00");
     expect(lines[1].includes("legacy overlap possible")).toBe(accounting === "legacy");
     expect((await mock.executeTool("TaskList", {})).content[0].text).toBe(list);
   });
@@ -981,22 +976,23 @@ describe("Hierarchical execution reports", () => {
     });
     await mock.executeTool("TaskUpdate", { taskId: "1.1", status: "in_progress" });
     vi.advanceTimersByTime(10_000);
-    await mock.fireLifecycle("turn_end", {
-      message: { role: "assistant", usage: { input: 10, output: 100, totalTokens: 110, cost: { total: 1 } } },
+    await mock.fireLifecycle("message_end", {
+      message: { role: "assistant", durationMs: 2500, usage: { input: 10, output: 100, totalTokens: 110, cost: { total: 1 } } },
     });
     await mock.executeTool("TaskUpdate", { taskId: "1.1", metadata: {
       executionStats: {
         usageAttribution: "exclusive", startedAt: Date.now() - 20_000, activeDurationMs: 20_000,
         inputTokens: 20, outputTokens: 200, totalTokens: 220, costUsd: 2,
+        outputTiming: { tokens: 200, durationMs: 5000, source: "provider" },
       },
     } });
     expect((await mock.executeTool("TaskList", {})).content[0].text).toContain(
-      "#1 [in_progress] Parent [$3.00] [330 tok] [10.0 tok/s]",
+      "#1 [in_progress] Parent [$3.00] [330 tok] [≈40.0 tok/s (mixed)]",
     );
     await mock.executeTool("TaskUpdate", { taskId: "1.1", status: "completed" });
     await mock.executeTool("TaskUpdate", { taskId: "1", status: "completed" });
     const detail = (await mock.executeTool("TaskGet", { taskId: "1" })).content[0].text;
-    expect(detail).toContain("↑ 30 · ↓ 300 · 330 tok · 10.0 tok/s · $3.00");
+    expect(detail).toContain("↑ 30 · ↓ 300 · 330 tok · ≈40.0 tok/s (mixed) · $3.00");
     expect(detail).not.toContain("legacy overlap possible");
   });
 
@@ -1004,24 +1000,73 @@ describe("Hierarchical execution reports", () => {
     await mock.executeTool("TaskCreate", { subject: "Parent", description: "desc" });
     await mock.executeTool("TaskUpdate", { taskId: "1", status: "in_progress" });
     vi.advanceTimersByTime(10_000);
-    await mock.fireLifecycle("turn_end", {
-      message: { role: "assistant", usage: { input: 10, output: 100, totalTokens: 110, cost: { total: 1 } } },
+    await mock.fireLifecycle("message_end", {
+      message: { role: "assistant", durationMs: 2500, usage: { input: 10, output: 100, totalTokens: 110, cost: { total: 1 } } },
     });
     await mock.executeTool("TaskCreate", { subject: "Child", description: "desc" });
     await mock.executeTool("TaskUpdate", { taskId: "1.1", status: "in_progress" });
     vi.advanceTimersByTime(20_000);
-    await mock.fireLifecycle("turn_end", {
-      message: { role: "assistant", usage: { input: 20, output: 200, totalTokens: 220, cost: { total: 2 } } },
+    await mock.fireLifecycle("message_end", {
+      message: { role: "assistant", durationMs: 5000, usage: { input: 20, output: 200, totalTokens: 220, cost: { total: 2 } } },
     });
     const list = (await mock.executeTool("TaskList", {})).content[0].text;
-    expect(list).toContain("#1 [in_progress] Parent [$3.00] [330 tok] [10.0 tok/s]");
-    expect(list).toContain("#1.1 [in_progress] Child [$2.00] [220 tok] [10.0 tok/s]");
+    expect(list).toContain("#1 [in_progress] Parent [$3.00] [330 tok] [≈40.0 tok/s (request)]");
+    expect(list).toContain("#1.1 [in_progress] Child [$2.00] [220 tok] [≈40.0 tok/s (request)]");
     expect(list).not.toContain("legacy overlap possible");
     await mock.executeTool("TaskUpdate", { taskId: "1.1", status: "pending" });
     await mock.fireLifecycle("agent_end", {});
     vi.advanceTimersByTime(60_000);
     const detail = (await mock.executeTool("TaskGet", { taskId: "1" })).content[0].text;
-    expect(detail).toContain("↑ 30 · ↓ 300 · 330 tok · 10.0 tok/s · $3.00");
+    expect(detail).toContain("↑ 30 · ↓ 300 · 330 tok · ≈40.0 tok/s (request) · $3.00");
+  });
+});
+
+describe("Output timing lifecycle", () => {
+  it("uses raw decode timing when available, then observed counts; tools and stale attempts cannot contribute", async () => {
+    piHost.version = "1.9.0";
+    vi.useFakeTimers();
+    const mock = mockPi();
+    const ctx = mockCtx();
+    initExtension(mock.pi as any);
+    const request = () => mock.fireLifecycle("before_provider_request", { payload: {} }, ctx);
+    const raw = (tokens: number, ms: number) => mock.fireLifecycle("provider_stream_event", {
+      provider: "local", model: "test", data: { timings: { predicted_n: tokens, predicted_ms: ms } },
+    }, ctx);
+    const end = (output: number) => mock.fireLifecycle("message_end", {
+      message: { role: "assistant", provider: "local", model: "test", usage: { output } },
+    }, ctx);
+    const delta = (type: string, output: number, value = "x") => mock.fireLifecycle("message_update", {
+      assistantMessageEvent: { type, delta: value, partial: { usage: { output } } },
+    }, ctx);
+    const detail = async () => (await mock.executeTool("TaskGet", { taskId: "1" })).content[0].text;
+    try {
+      await mock.fireLifecycle("agent_start", {});
+      await mock.executeTool("TaskCreate", { subject: "Run build", description: "" });
+      await mock.executeTool("TaskUpdate", { taskId: "1", status: "in_progress" });
+      await request();
+      await raw(100, 2500);
+      await end(100);
+      expect(await detail()).toContain("40.0 tok/s");
+
+      await mock.fireLifecycle("message_end", { message: { role: "toolResult", usage: { output: 700 } } }, ctx);
+      vi.advanceTimersByTime(60_000);
+      await request();
+      await raw(80, 5); // Failed attempt followed by a retry.
+      await request();
+      await delta("thinking_delta", 20);
+      vi.advanceTimersByTime(1000);
+      await delta("text_delta", 40);
+      vi.advanceTimersByTime(500);
+      await delta("toolcall_delta", 80);
+      vi.advanceTimersByTime(15_000);
+      await delta("text_delta", 999, ""); // Transport metadata, not generated output.
+      await end(80);
+      await mock.executeTool("TaskUpdate", { taskId: "1", status: "completed" });
+      expect(await detail()).toContain("↓ 180 · 180 tok · ≈40.0 tok/s (mixed, 160/180 output tokens timed)");
+    } finally {
+      await mock.fireLifecycle("session_shutdown");
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -1081,11 +1126,11 @@ describe("Work clock lifecycle", () => {
       vi.advanceTimersByTime(10_000);
       expect(row()).toContain("Verifying export tests…");
       expect(row()).not.toContain("Waiting for input");
-      await mock.fireLifecycle("turn_end", {
-        message: { role: "assistant", usage: { input: 50, output: 245, totalTokens: 295 } },
+      await mock.fireLifecycle("message_end", {
+        message: { role: "assistant", durationMs: 5000, usage: { input: 50, output: 245, totalTokens: 295 } },
       }, ctx);
       await mock.executeTool("TaskUpdate", { taskId: "1", status: "completed" });
-      expect(row()).toContain("14:02:10 → 14:03:30 Δ1:20 ⚙︎ 0:30 · ↑50 ↓245 Σ295 · 5.0 t/s");
+      expect(row()).toContain("14:02:10 → 14:03:30 Δ1:20 ⚙︎ 0:30 · ↑50 ↓245 Σ295 · ≈49.0 t/s");
       const detail = (await mock.executeTool("TaskGet", { taskId: "1" })).content[0].text;
       expect(detail).toContain("work 30s · input wait 20s");
     } finally {

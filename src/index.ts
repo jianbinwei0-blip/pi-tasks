@@ -19,6 +19,7 @@ import { join, resolve } from "node:path";
 import { type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, VERSION } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { AutoClearManager } from "./auto-clear.js";
+import { ResponseTimer } from "./output-timing.js";
 import { ProcessTracker } from "./process-tracker.js";
 import { PromptTaskHierarchy } from "./prompt-task-hierarchy.js";
 import {
@@ -68,10 +69,10 @@ function formatDuration(ms: number): string {
   return remMin > 0 ? `${hr}h ${remMin}m` : `${hr}h`;
 }
 
-/** Pi 0.84.4 added blocking UI-prompt events, after adding agent_settled in 0.80.4. */
-function supportsWorkTiming(version: string): boolean {
-  const [major, minor, patch] = version.split(".").map(part => Number.parseInt(part, 10));
-  return major >= 1 || (major === 0 && (minor > 84 || (minor === 84 && patch >= 4)));
+/** The package also builds against Pi 0.78; register newer optional hooks only on hosts that emit them. */
+function supportsPi0(minMinor: number, minPatch = 0): boolean {
+  const [major, minor, patch] = VERSION.split(".").map(part => Number.parseInt(part, 10));
+  return major >= 1 || (major === 0 && (minor > minMinor || (minor === minMinor && patch >= minPatch)));
 }
 
 function formatWorkTimingParts(stats: TaskExecutionReport): string[] {
@@ -167,7 +168,8 @@ export default function (pi: ExtensionAPI) {
   let store = new TaskStore(resolveStorePath());
   const promptTaskHierarchy = new PromptTaskHierarchy();
   const tracker = new ProcessTracker();
-  const measureWorkTime = supportsWorkTiming(VERSION);
+  const measureWorkTime = supportsPi0(84, 4);
+  const responseTimer = new ResponseTimer();
   const widget = new TaskWidget(store, cfg, measureWorkTime);
   let browsingTasks = false;
 
@@ -433,6 +435,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("turn_start", async (_event, ctx) => {
+    responseTimer.startTurn();
     onTurnStart(cadence);
     latestCtx = ctx;
     widget.setUICtx(ctx.ui as UICtx);
@@ -441,13 +444,12 @@ export default function (pi: ExtensionAPI) {
   });
 
   // ── Usage tracking ──
-  // Accumulate throughput time only while the foreground agent is running. This excludes
-  // idle gaps between agent_end and the user's next prompt. Background subagents remain
-  // continuously active from launch until their completion event.
+  // Agent activity and measured work are independent of output throughput.
   pi.on("agent_start", async () => {
     widget.setAgentActive(true);
   });
   pi.on("agent_end", async () => {
+    responseTimer.reset();
     widget.setAgentActive(false);
   });
 
@@ -467,19 +469,33 @@ export default function (pi: ExtensionAPI) {
     workEvents.on("ui_prompt_end", () => widget.setWaitingForInput(false));
   }
 
-  // Feed per-turn token counts and model cost from assistant messages into the widget.
-  pi.on("turn_end", async (event) => {
-    const msg = event.message as any;
-    if (msg?.role === "assistant" && msg.usage) {
-      widget.addTokenUsage(
-        msg.usage.input ?? 0,
-        msg.usage.output ?? 0,
-        extractUsageCost(msg.usage),
-        extractUsageTotalTokens(msg.usage),
-        msg.usage.cacheRead ?? 0,
-        msg.usage.cacheWrite ?? 0,
-      );
+  pi.on("before_provider_request", () => responseTimer.startRequest());
+  if (supportsPi0(99)) {
+    const rawEvents = pi as ExtensionAPI & {
+      on(event: "provider_stream_event", handler: (event: { provider: string; model: string; data: unknown }) => void): void;
+    };
+    rawEvents.on("provider_stream_event", event => responseTimer.observeProvider(event));
+  }
+  pi.on("message_update", ({ assistantMessageEvent: event }) => {
+    if ((event.type === "text_delta" || event.type === "thinking_delta" || event.type === "toolcall_delta")
+      && event.delta.length > 0) responseTimer.observeOutput(event.partial.usage?.output);
+  });
+
+  // message_end precedes tool execution. Record tokens and time together, before a
+  // TaskUpdate can complete the generating task or activate a different one.
+  pi.on("message_end", ({ message }) => {
+    if (message.role !== "assistant") return;
+    const { usage } = message;
+    if (!usage) {
+      responseTimer.reset();
+      return;
     }
+    widget.addTokenUsage({
+      inputTokens: usage.input, outputTokens: usage.output,
+      costUsd: extractUsageCost(usage), totalTokens: extractUsageTotalTokens(usage),
+      cacheReadTokens: usage.cacheRead, cacheWriteTokens: usage.cacheWrite,
+      outputTiming: responseTimer.finish(message),
+    });
   });
 
   // ── System-reminder injection ──
@@ -570,7 +586,10 @@ export default function (pi: ExtensionAPI) {
     showPersistedTasks(event.reason !== "new");
   });
 
-  pi.on("session_shutdown", async () => widget.dispose());
+  pi.on("session_shutdown", () => {
+    responseTimer.reset();
+    widget.dispose();
+  });
 
   // Older Pi versions emit session_switch on /new and /resume instead of rebuilding the extension.
   // Reset session-scoped state so the store switches to the appropriate session file.
@@ -581,6 +600,7 @@ export default function (pi: ExtensionAPI) {
     const isResume = event?.reason === "resume";
 
     // Reset session-scoped state for both /new and /resume
+    responseTimer.reset();
     alwaysTaskInstructionDue = false;
     promptTaskHierarchy.reset();
     storeUpgraded = false;
@@ -713,7 +733,7 @@ Returns a summary of each task:
 - **status**: 'pending', 'in_progress', or 'completed'
 - **owner**: Agent ID if assigned, empty if available
 - **blockedBy**: List of open task IDs that must be resolved first (tasks with blockedBy cannot be claimed until dependencies resolve)
-- **execution stats**: Cost, total token count, cache hit ratio, and active-time output-token rate when available; parent rows include all descendants
+- **execution stats**: Cost, total token count, cache hit ratio, and measured output-token rate (≈ means estimated) when available; parent rows include all descendants
 
 Use TaskGet with a specific task ID to view full details including description and comments.`,
     parameters: Type.Object({}),
@@ -800,7 +820,7 @@ Returns full task details:
 - **parent**: Parent task ID when this is a subtask
 - **blocks**: Tasks waiting on this one to complete
 - **blockedBy**: Tasks that must complete before this one can start
-- **execution stats**: Timing, input/output/total tokens, cache hit ratio, active-time output-token rate, and cost when available; parent usage includes all descendants
+- **execution stats**: Timing, input/output/total tokens, cache hit ratio, measured output-token rate (≈ means estimated), and cost when available; parent usage includes all descendants
 
 ## Tips
 

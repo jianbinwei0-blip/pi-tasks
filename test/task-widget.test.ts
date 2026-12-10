@@ -165,13 +165,13 @@ describe("TaskWidget", () => {
     });
   });
 
-  it("persists completed task stats after execution finishes", () => {
+  it("persists completed totals without inventing a rate for untimed output", () => {
     vi.setSystemTime(new Date("2026-04-13T15:04:00Z"));
     store.create("Finished task", "Desc", "Working");
     store.update("1", { status: "in_progress" });
     widget.setActiveTask("1", true);
 
-    widget.addTokenUsage(1500, 800);
+    widget.addTokenUsage({ inputTokens: 1500, outputTokens: 800 });
     vi.advanceTimersByTime(65_000);
 
     store.update("1", { status: "completed" });
@@ -183,27 +183,36 @@ describe("TaskWidget", () => {
     expect(lines[1]).toContain("↑1.5k");
     expect(lines[1]).toContain("↓800");
     expect(lines[1]).toContain("Σ2.3k");
-    expect(lines[1]).toContain("12.3 t/s");
+    expect(lines[1]).not.toContain("t/s");
+    expect(store.get("1")!.metadata.executionStats).toMatchObject({
+      durationMs: 65_000, activeDurationMs: 65_000, outputTokens: 800, totalTokens: 2300,
+    });
+    expect(store.get("1")!.metadata.executionStats?.outputTiming).toBeUndefined();
   });
 
-  it("excludes time waiting for the next user prompt from token speed", () => {
+  it("keeps token speed unchanged during a tool call and while waiting for the next prompt", () => {
     vi.setSystemTime(new Date("2026-04-13T15:04:00Z"));
     store.create("Multi-prompt task", "Desc", "Working");
     store.update("1", { status: "in_progress" });
     widget.setActiveTask("1", true);
 
-    vi.advanceTimersByTime(10_000);
-    widget.addTokenUsage(0, 100);
-    widget.setAgentActive(false);
+    vi.advanceTimersByTime(4_000);
+    widget.addTokenUsage({ outputTokens: 100, outputTiming: { tokens: 100, durationMs: 2500, source: "stream" } });
+    expect(renderWidget(ui.state)[1]).toContain(" · ≈40.0 t/s");
 
-    vi.advanceTimersByTime(50_000);
+    vi.advanceTimersByTime(6_000); // A tool is still running, but no model output is generated.
     let lines = renderWidget(ui.state);
+    expect(lines[1]).toContain("Δ0:10");
+    expect(lines[1]).toContain(" · ≈40.0 t/s");
+    widget.setAgentActive(false);
+    vi.advanceTimersByTime(50_000);
+    lines = renderWidget(ui.state);
     expect(lines[1]).toContain("Δ1:00");
-    expect(lines[1]).toContain("10.0 t/s");
+    expect(lines[1]).toContain(" · ≈40.0 t/s");
 
     widget.setAgentActive(true);
     vi.advanceTimersByTime(10_000);
-    widget.addTokenUsage(0, 100);
+    widget.addTokenUsage({ outputTokens: 100 });
     store.update("1", { status: "completed" });
     widget.setActiveTask("1", false);
 
@@ -211,10 +220,11 @@ describe("TaskWidget", () => {
       durationMs: 70_000,
       activeDurationMs: 20_000,
       outputTokens: 200,
+      outputTiming: { tokens: 100, durationMs: 2500, source: "stream" },
     });
     lines = renderWidget(ui.state);
     expect(lines[1]).toContain("Δ1:10");
-    expect(lines[1]).toContain("10.0 t/s");
+    expect(lines[1]).toContain(" · ≈40.0 t/s*");
   });
 
   it("keeps background-agent time continuous without copying foreground usage", () => {
@@ -224,7 +234,7 @@ describe("TaskWidget", () => {
     widget.setActiveTask("1", true);
 
     vi.advanceTimersByTime(10_000);
-    widget.addTokenUsage(0, 100);
+    widget.addTokenUsage({ outputTokens: 100, outputTiming: { tokens: 100, durationMs: 1000, source: "provider" } });
     store.update("1", { status: "completed" });
     widget.setActiveTask("1", false);
 
@@ -245,6 +255,7 @@ describe("TaskWidget", () => {
         durationMs: 112_000,
         inputTokens: 23_400,
         outputTokens: 3516,
+        outputTiming: { tokens: 3516, durationMs: 60_000, source: "provider" },
         cacheReadTokens: 3_320_884,
         cacheWriteTokens: 0,
         totalTokens: 3_347_800,
@@ -256,7 +267,7 @@ describe("TaskWidget", () => {
 
     const lines = renderWidget(ui.state);
     expect(lines[1]).toContain(
-      "(13:48:35 → 13:50:27 Δ1:52 · ↑23.4k ↓3.5k Σ3.3M ⨀99.3% · 31.4 t/s · $1.88)",
+      "(13:48:35 → 13:50:27 Δ1:52 · ↑23.4k ↓3.5k Σ3.3M ⨀99.3% · 58.6 t/s · $1.88)",
     );
   });
 
@@ -288,6 +299,7 @@ describe("TaskWidget", () => {
         startedAt,
         inputTokens: 23_400,
         outputTokens: 3516,
+        outputTiming: { tokens: 3516, durationMs: 60_000, source: "request" },
         cacheReadTokens: 3_320_884,
         cacheWriteTokens: 0,
         totalTokens: 3_347_800,
@@ -299,7 +311,7 @@ describe("TaskWidget", () => {
 
     const lines = renderWidget(ui.state);
     expect(lines[1]).toContain(
-      "(13:48:35 Δ1:52 · ↑23.4k ↓3.5k Σ3.3M ⨀99.3% · 31.4 t/s · $1.88)",
+      "(13:48:35 Δ1:52 · ↑23.4k ↓3.5k Σ3.3M ⨀99.3% · ≈58.6 t/s · $1.88)",
     );
   });
 
@@ -307,11 +319,13 @@ describe("TaskWidget", () => {
     store.create("Remember stats", "Desc", "Working");
     store.update("1", { status: "in_progress" });
     widget.setActiveTask("1", true);
-    widget.addTokenUsage(500, 200);
+    const outputTiming = { tokens: 200, durationMs: 2000, source: "stream" } as const;
+    widget.addTokenUsage({ inputTokens: 500, outputTokens: 200, outputTiming });
 
     vi.advanceTimersByTime(5000);
     store.update("1", { status: "completed" });
     widget.setActiveTask("1", false);
+    expect(store.get("1")!.metadata.executionStats?.outputTiming).toEqual(outputTiming);
     widget.dispose();
 
     const restoredUi = mockUICtx();
@@ -325,7 +339,7 @@ describe("TaskWidget", () => {
     expect(lines[1]).toContain("↑500");
     expect(lines[1]).toContain("↓200");
     expect(lines[1]).toContain("Σ700");
-    expect(lines[1]).toContain("40.0 t/s");
+    expect(lines[1]).toContain(" · ≈100.0 t/s");
 
     restoredWidget.dispose();
   });
@@ -393,7 +407,7 @@ describe("TaskWidget", () => {
     expect(lines[1]).toContain("↓3.4k");
     expect(lines[1]).toContain("Σ4.6k");
     expect(lines[1]).not.toContain("⨀");
-    expect(lines[1]).toContain("37.8 t/s");
+    expect(lines[1]).not.toContain("t/s");
 
     restoredWidget.dispose();
   });
@@ -946,13 +960,17 @@ describe("TaskWidget", () => {
     expect(lines[3]).toContain("In progress task");
   });
 
-  it("tracks token usage for active tasks", () => {
+  it("combines timed turns by token count and duration for active tasks", () => {
     store.create("Active task", "Desc", "Running");
     store.update("1", { status: "in_progress" });
     widget.setActiveTask("1", true);
 
-    widget.addTokenUsage(1000, 500);
-    widget.addTokenUsage(500, 300);
+    widget.addTokenUsage({
+      inputTokens: 1000, outputTokens: 500, outputTiming: { tokens: 500, durationMs: 2000, source: "provider" },
+    });
+    widget.addTokenUsage({
+      inputTokens: 500, outputTokens: 300, outputTiming: { tokens: 300, durationMs: 6000, source: "request" },
+    });
     vi.advanceTimersByTime(10_000);
 
     const lines = renderWidget(ui.state);
@@ -960,7 +978,8 @@ describe("TaskWidget", () => {
     expect(activeLine).toContain("↑1.5k");
     expect(activeLine).toContain("↓800");
     expect(activeLine).toContain("Σ2.3k");
-    expect(activeLine).toContain("80.0 t/s");
+    expect(activeLine).toContain(" · ≈100.0 t/s");
+    expect(widget.getExecutionStats().get("1")?.outputTiming).toEqual({ tokens: 800, durationMs: 8000, source: "mixed" });
   });
 
   it("aggregates and persists cache usage across turns", () => {
@@ -968,8 +987,10 @@ describe("TaskWidget", () => {
     store.update("1", { status: "in_progress" });
     widget.setActiveTask("1", true);
 
-    widget.addTokenUsage(1000, 500, 0, 4500, 3000, 0);
-    widget.addTokenUsage(500, 300, 0, 2300, 500, 1000);
+    widget.addTokenUsage({ inputTokens: 1000, outputTokens: 500, totalTokens: 4500, cacheReadTokens: 3000 });
+    widget.addTokenUsage({
+      inputTokens: 500, outputTokens: 300, totalTokens: 2300, cacheReadTokens: 500, cacheWriteTokens: 1000,
+    });
 
     let lines = renderWidget(ui.state);
     let taskLine = lines.find(l => l.includes("Using cache…"));
@@ -995,7 +1016,9 @@ describe("TaskWidget", () => {
     store.update("1", { status: "in_progress" });
     widget.setActiveTask("1", true);
 
-    widget.addTokenUsage(1000, 500, 0.0123, 4500, 3000, 0);
+    widget.addTokenUsage({
+      inputTokens: 1000, outputTokens: 500, costUsd: 0.0123, totalTokens: 4500, cacheReadTokens: 3000,
+    });
 
     let lines = renderWidget(ui.state);
     let taskLine = lines.find(l => l.includes("Running costed work…"));
@@ -1017,11 +1040,12 @@ describe("TaskWidget", () => {
     expect(taskLine).toContain("$0.01");
   });
 
-  it("preserves persisted start time and tokens when a resumed task becomes active", () => {
+  it("preserves legacy counters on resume but uses only new timed output for speed", () => {
     vi.setSystemTime(new Date("2026-04-13T15:06:00Z"));
     store.create("Resumed active", "Desc", "Continuing", {
       executionStats: {
         startedAt: Date.parse("2026-04-13T15:04:00Z"),
+        activeDurationMs: 30_000,
         inputTokens: 1000,
         outputTokens: 500,
         costUsd: 0.0042,
@@ -1030,7 +1054,11 @@ describe("TaskWidget", () => {
     store.update("1", { status: "in_progress" });
 
     widget.setActiveTask("1", true);
-    widget.addTokenUsage(250, 125, 0.0021);
+    expect(renderWidget(ui.state)[1]).not.toContain("t/s");
+    widget.addTokenUsage({
+      inputTokens: 250, outputTokens: 125, costUsd: 0.0021,
+      outputTiming: { tokens: 125, durationMs: 2500, source: "provider" },
+    });
 
     const lines = renderWidget(ui.state);
     const activeLine = lines.find(l => l.includes("Continuing…"));
@@ -1038,7 +1066,7 @@ describe("TaskWidget", () => {
     expect(activeLine).toContain("↑1.3k");
     expect(activeLine).toContain("↓625");
     expect(activeLine).toContain("Σ1.9k");
-    expect(activeLine).toContain("5.2 t/s");
+    expect(activeLine).toContain(" · 50.0 t/s*");
     expect(activeLine).toContain("$0.01");
 
     store.update("1", { status: "completed" });
@@ -1046,8 +1074,10 @@ describe("TaskWidget", () => {
 
     expect(store.get("1")!.metadata.executionStats).toMatchObject({
       startedAt: Date.parse("2026-04-13T15:04:00Z"),
+      activeDurationMs: 30_000,
       inputTokens: 1250,
       outputTokens: 625,
+      outputTiming: { tokens: 125, durationMs: 2500, source: "provider" },
       totalTokens: 1875,
       costUsd: 0.0063,
     });
@@ -1107,6 +1137,7 @@ describe("TaskWidget", () => {
       executionStats: {
         startedAt, activeDurationMs: 10_000,
         inputTokens: 100, outputTokens: 100, totalTokens: 200, costUsd: 1,
+        outputTiming: { tokens: 100, durationMs: 1000, source: "provider" },
       },
     });
     store.update("1", { status: "in_progress" });
@@ -1115,6 +1146,7 @@ describe("TaskWidget", () => {
         startedAt, completedAt: startedAt + 20_000, durationMs: 20_000,
         activeDurationMs: 10_000, inputTokens: 100, outputTokens: 200,
         cacheReadTokens: 600, cacheWriteTokens: 200, totalTokens: 1100, costUsd: 2,
+        usageAttribution: "exclusive", outputTiming: { tokens: 100, durationMs: 4000, source: "stream" },
       },
     });
     store.createSubtask("1.1", "Grandchild", "Desc", undefined, {
@@ -1129,10 +1161,13 @@ describe("TaskWidget", () => {
     widget.update();
 
     const lines = renderWidget(ui.state);
-    expect(lines[1]).toContain("Δ1:00 · ↑300 ↓600 Σ2k ⨀64.3% · 20.0 t/s · $6.00");
+    expect(lines[1]).toContain("Δ1:00 · ↑300 ↓600 Σ2k ⨀64.3% · ≈40.0 t/s* · $6.00");
     expect(lines[1]).toContain("legacy overlap possible");
     expect(lines[2]).toContain("and 2 more");
-    expect(store.get("1")!.metadata.executionStats?.totalTokens).toBe(200);
+    expect(widget.getExecutionStats().get("1")?.outputTiming).toEqual({ tokens: 200, durationMs: 5000, source: "mixed" });
+    expect(store.get("1")!.metadata.executionStats).toMatchObject({
+      totalTokens: 200, outputTiming: { tokens: 100, durationMs: 1000, source: "provider" },
+    });
     expect(renderWidget(ui.state)).toEqual(lines);
   });
 
@@ -1145,11 +1180,14 @@ describe("TaskWidget", () => {
       widget.setActiveTask(id);
     }
     vi.advanceTimersByTime(10_000);
-    widget.addTokenUsage(100, 50, 1, 400, 200, 50);
+    widget.addTokenUsage({
+      inputTokens: 100, outputTokens: 50, costUsd: 1, totalTokens: 400, cacheReadTokens: 200, cacheWriteTokens: 50,
+      outputTiming: { tokens: 50, durationMs: 2000, source: "provider" },
+    });
     const lines = renderWidget(ui.state);
-    expect(lines[1]).toContain("↑100 ↓50 Σ400 ⨀57.1% · 5.0 t/s · $1.00");
-    expect(lines[2]).toContain("↑50 ↓25 Σ200 ⨀57.1% · 5.0 t/s · $0.50");
-    expect(lines[3]).toContain("↑50 ↓25 Σ200 ⨀57.1% · 5.0 t/s · $0.50");
+    expect(lines[1]).toContain("↑100 ↓50 Σ400 ⨀57.1% · 25.0 t/s · $1.00");
+    expect(lines[2]).toContain("↑50 ↓25 Σ200 ⨀57.1% · 25.0 t/s · $0.50");
+    expect(lines[3]).toContain("↑50 ↓25 Σ200 ⨀57.1% · 25.0 t/s · $0.50");
     expect(lines.join("\n")).not.toContain("legacy overlap possible");
   });
 
@@ -1158,31 +1196,36 @@ describe("TaskWidget", () => {
     store.update("1", { status: "in_progress" });
     widget.setActiveTask("1");
     vi.advanceTimersByTime(10_000);
-    widget.addTokenUsage(10, 100, 1);
+    widget.addTokenUsage({
+      inputTokens: 10, outputTokens: 100, costUsd: 1, outputTiming: { tokens: 100, durationMs: 2000, source: "provider" },
+    });
 
     store.createSubtask("1", "Child", "Desc");
     store.update("1.1", { status: "in_progress" });
     widget.setActiveTask("1.1");
     vi.advanceTimersByTime(20_000);
-    widget.addTokenUsage(20, 200, 2);
+    widget.addTokenUsage({
+      inputTokens: 20, outputTokens: 200, costUsd: 2, outputTiming: { tokens: 200, durationMs: 3000, source: "provider" },
+    });
     store.update("1.1", { status: "completed" });
     widget.setActiveTask("1.1", false);
 
     widget.setAgentActive(false);
     vi.advanceTimersByTime(60_000);
-    expect(renderWidget(ui.state)[1]).toContain("↑30 ↓300 Σ330 · 10.0 t/s · $3.00");
+    expect(renderWidget(ui.state)[1]).toContain("↑30 ↓300 Σ330 · 60.0 t/s · $3.00");
     widget.setAgentActive(true);
     vi.advanceTimersByTime(10_000);
-    widget.addTokenUsage(10, 100, 1);
+    widget.addTokenUsage({ inputTokens: 10, outputTokens: 100, costUsd: 1 });
     store.update("1", { status: "completed" });
     widget.setActiveTask("1", false);
 
     expect(store.get("1")!.metadata.executionStats).toMatchObject({
       inputTokens: 20, outputTokens: 200, totalTokens: 220, costUsd: 2, activeDurationMs: 20_000,
+      outputTiming: { tokens: 100, durationMs: 2000, source: "provider" },
     });
     const before = renderWidget(ui.state);
-    expect(before[1]).toContain("Δ1:40 · ↑40 ↓400 Σ440 · 10.0 t/s · $4.00");
-    expect(before[2]).toContain("Δ0:20 · ↑20 ↓200 Σ220 · 10.0 t/s · $2.00");
+    expect(before[1]).toContain("Δ1:40 · ↑40 ↓400 Σ440 · 60.0 t/s* · $4.00");
+    expect(before[2]).toContain("Δ0:20 · ↑20 ↓200 Σ220 · 66.7 t/s · $2.00");
     widget.dispose();
     widget = new TaskWidget(store);
     widget.setUICtx(ui.ctx);
@@ -1194,7 +1237,7 @@ describe("TaskWidget", () => {
     store.create("Old session", "Desc");
     store.update("1", { status: "in_progress" });
     widget.setActiveTask("1");
-    widget.addTokenUsage(10, 100, 1);
+    widget.addTokenUsage({ inputTokens: 10, outputTokens: 100, costUsd: 1 });
     const otherStore = new TaskStore();
     otherStore.create("New session", "Desc", undefined, {
       executionStats: { startedAt: Date.now(), totalTokens: 500, costUsd: 2 },
@@ -1220,11 +1263,15 @@ describe("TaskWidget", () => {
     store.update("1.1", { status: "in_progress" });
     widget.setActiveTask("1.1");
     vi.advanceTimersByTime(10_000);
-    widget.addTokenUsage(10, 100, 1);
+    widget.addTokenUsage({
+      inputTokens: 10, outputTokens: 100, costUsd: 1, outputTiming: { tokens: 100, durationMs: 2000, source: "provider" },
+    });
     expect(widget.getExecutionStats().get("1.1")).toMatchObject({
       inputTokens: 20, outputTokens: 200, totalTokens: 220, costUsd: 2, activeDurationMs: 30_000,
     });
-    expect(renderWidget(ui.state)[1]).toContain("↑30 ↓300 Σ330 · 7.5 t/s · $3.00");
+    const lines = renderWidget(ui.state);
+    expect(lines[1]).toContain("↑30 ↓300 Σ330 · 50.0 t/s* · $3.00");
+    expect(lines[2]).not.toContain("t/s");
   });
 
   it("does not invent active time for a parent completed without direct work", () => {
@@ -1234,7 +1281,7 @@ describe("TaskWidget", () => {
     store.update("1.1", { status: "in_progress" });
     widget.setActiveTask("1.1");
     vi.advanceTimersByTime(20_000);
-    widget.addTokenUsage(20, 200);
+    widget.addTokenUsage({ inputTokens: 20, outputTokens: 200 });
     store.update("1.1", { status: "completed" });
     widget.setActiveTask("1.1", false);
     store.update("1", { status: "completed" });
@@ -1242,7 +1289,7 @@ describe("TaskWidget", () => {
     expect(widget.getExecutionStats().get("1")).toMatchObject({
       totalTokens: 220, activeDurationMs: 20_000, durationMs: 30_000,
     });
-    expect(renderWidget(ui.state)[1]).toContain("10.0 t/s");
+    expect(renderWidget(ui.state)[1]).not.toContain("t/s");
   });
 
   it("preserves reported partial counters when completing a task without live metrics", () => {
@@ -1256,10 +1303,12 @@ describe("TaskWidget", () => {
       totalTokens: 230, activeDurationMs: 20_000, durationMs: 20_000, costUsd: 1,
     });
     expect(store.get("1")!.metadata.executionStats?.usageAttribution).toBeUndefined();
-    expect(renderWidget(ui.state)[1]).toContain("↑30 ↓200 Σ230 · 10.0 t/s · $1.00");
+    const line = renderWidget(ui.state)[1];
+    expect(line).toContain("↑30 ↓200 Σ230 · $1.00");
+    expect(line).not.toContain("t/s");
   });
 
-  it("allocates odd token counts without losing remainders", () => {
+  it("conserves odd token counts and allocates duration in proportion to each leaf's timed tokens", () => {
     store.create("Parent", "Desc");
     for (let i = 0; i < 3; i++) {
       const child = store.createSubtask("1", `Child ${i}`, "Desc");
@@ -1267,13 +1316,24 @@ describe("TaskWidget", () => {
       widget.setActiveTask(child.id);
     }
     vi.advanceTimersByTime(9000);
-    widget.addTokenUsage(101, 51, 1, 407, 202, 53);
-    const stats = widget.getExecutionStats().get("1")!;
-    expect(stats).toMatchObject({
+    widget.addTokenUsage({
+      inputTokens: 101, outputTokens: 51, costUsd: 1, totalTokens: 407, cacheReadTokens: 202, cacheWriteTokens: 53,
+      outputTiming: { tokens: 5, durationMs: 1250, source: "stream" },
+    });
+    const reports = widget.getExecutionStats();
+    const parent = reports.get("1")!;
+    expect(parent).toMatchObject({
       inputTokens: 101, outputTokens: 51, totalTokens: 407, cacheReadTokens: 202,
       cacheWriteTokens: 53, activeDurationMs: 9000,
+      outputTiming: { tokens: 5, durationMs: 1250, source: "stream" },
     });
-    expect(stats.costUsd).toBeCloseTo(1);
+    expect(parent.costUsd).toBeCloseTo(1);
+    const shares = ["1.1", "1.2", "1.3"].map(id => reports.get(id)!.outputTiming!);
+    expect(shares.map(share => share.tokens).sort((a, b) => a - b)).toEqual([1, 2, 2]);
+    for (const share of shares) {
+      expect(share.durationMs).toBeCloseTo(share.tokens * 250);
+      expect(share.source).toBe("stream");
+    }
   });
 
   it("splits foreground token usage across active tasks", () => {
@@ -1284,7 +1344,9 @@ describe("TaskWidget", () => {
     widget.setActiveTask("1", true);
     widget.setActiveTask("2", true);
 
-    widget.addTokenUsage(100, 50);
+    widget.addTokenUsage({
+      inputTokens: 100, outputTokens: 50, outputTiming: { tokens: 1, durationMs: 50, source: "stream" },
+    });
 
     const lines = renderWidget(ui.state);
     // A single foreground turn is allocated, not copied to every task.
@@ -1292,6 +1354,9 @@ describe("TaskWidget", () => {
     expect(lines[1]).toContain("Σ75");
     expect(lines[2]).toContain("↑50");
     expect(lines[2]).toContain("Σ75");
+    const timedRows = lines.filter(line => line.includes("t/s"));
+    expect(timedRows).toHaveLength(1);
+    expect(timedRows[0]).toContain(" · ≈20.0 t/s*");
   });
 
   it("dispose clears widget and timer", () => {
@@ -1333,7 +1398,7 @@ describe("TaskWidget", () => {
     store.create("Task", "Desc", "Running");
     store.update("1", { status: "in_progress" });
     widget.setActiveTask("1", true);
-    widget.addTokenUsage(100, 50);
+    widget.addTokenUsage({ inputTokens: 100, outputTokens: 50 });
 
     // Delete task externally
     store.update("1", { status: "deleted" });
@@ -1425,11 +1490,12 @@ describe("TaskWidget work timing", () => {
     expect(stats.get("1.2")).toMatchObject({ workDurationMs: 6_000, activeDurationMs: 3_000 });
   });
 
-  it("retains measured spans across widget recreation without counting time offline", () => {
+  it("retains work spans and output timing across widget recreation without counting time offline", () => {
     store.create("Retained task", "Desc");
     widget.setAgentActive(true);
     start("1");
     vi.advanceTimersByTime(10_000);
+    widget.addTokenUsage({ outputTokens: 100, outputTiming: { tokens: 100, durationMs: 2000, source: "request" } });
     widget.setWaitingForInput(true);
     vi.advanceTimersByTime(5_000);
     widget.dispose();
@@ -1438,12 +1504,18 @@ describe("TaskWidget work timing", () => {
     widget = new TaskWidget(store, {}, true);
     widget.setUICtx(ui.ctx);
     widget.update();
-    expect(renderWidget(ui.state)[1]).toContain("Δ1:15 ⚙︎ 0:10");
-    expect(renderWidget(ui.state)[1]).not.toContain("Waiting for input");
+    const restored = renderWidget(ui.state)[1];
+    expect(restored).toContain("Δ1:15 ⚙︎ 0:10");
+    expect(restored).toContain(" · ≈50.0 t/s");
+    expect(restored).not.toContain("Waiting for input");
     widget.setAgentActive(true);
     start("1");
     vi.advanceTimersByTime(5_000);
-    expect(widget.getExecutionStats().get("1")).toMatchObject({ workDurationMs: 15_000, inputWaitDurationMs: 5_000 });
+    widget.addTokenUsage({ outputTokens: 200, outputTiming: { tokens: 200, durationMs: 3000, source: "provider" } });
+    expect(widget.getExecutionStats().get("1")).toMatchObject({
+      workDurationMs: 15_000, inputWaitDurationMs: 5_000, outputTokens: 300,
+      outputTiming: { tokens: 300, durationMs: 5000, source: "mixed" },
+    });
   });
 
   it("does not relabel legacy allocated time as measured work", () => {
@@ -1455,7 +1527,8 @@ describe("TaskWidget work timing", () => {
     widget.update();
     const line = renderWidget(ui.state)[1];
     expect(line).toContain("Δ1:00");
-    expect(line).toContain("10.0 t/s");
+    expect(line).toContain("↑50 ↓150 Σ200");
+    expect(line).not.toContain("t/s");
     expect(line).not.toContain("⚙︎");
   });
 });
@@ -1531,7 +1604,7 @@ describe("compact duration (via widget rendering)", () => {
     store.update("1", { status: "in_progress" });
     widget.setActiveTask("1", true);
 
-    widget.addTokenUsage(500, 200);
+    widget.addTokenUsage({ inputTokens: 500, outputTokens: 200 });
     widget.update();
 
     const lines = renderWidget(ui.state);
@@ -1545,7 +1618,7 @@ describe("compact duration (via widget rendering)", () => {
     store.update("1", { status: "in_progress" });
     widget.setActiveTask("1", true);
 
-    widget.addTokenUsage(2000, 4100);
+    widget.addTokenUsage({ inputTokens: 2000, outputTokens: 4100 });
     widget.update();
 
     const lines = renderWidget(ui.state);

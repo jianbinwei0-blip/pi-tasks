@@ -8,6 +8,21 @@ export type TaskWorkPhase = "work" | "inputWait";
 export type TaskWorkInterval = readonly [startMs: number, endMs: number];
 export type TaskWorkTiming = Readonly<Partial<Record<TaskWorkPhase, readonly TaskWorkInterval[]>>>;
 
+/** Output tokens and the time for those same tokens, never a task or agent duration. */
+export interface OutputTiming {
+  tokens: number;
+  durationMs: number;
+  source: "provider" | "stream" | "request" | "mixed";
+}
+
+export function isOutputTiming(value: unknown): value is OutputTiming {
+  if (!value || typeof value !== "object") return false;
+  const { tokens, durationMs, source } = value as Partial<OutputTiming>;
+  return typeof tokens === "number" && Number.isSafeInteger(tokens) && tokens > 0
+    && typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0
+    && (source === "provider" || source === "stream" || source === "request" || source === "mixed");
+}
+
 /** Stored counters are task-local; inclusive reports are derived, never stored here. */
 export interface TaskExecutionStats {
   /** New counters allocate shared work once; absent on legacy, potentially overlapping records. */
@@ -24,6 +39,8 @@ export interface TaskExecutionStats {
   workTiming?: TaskWorkTiming;
   inputTokens?: number;
   outputTokens?: number;
+  /** Only measured output contributes; legacy/untimed usage remains in outputTokens. */
+  outputTiming?: OutputTiming;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   /** Allocated provider-reported total, including cache-read and cache-write tokens. */
@@ -44,6 +61,8 @@ export function isTaskExecutionStats(value: unknown): value is TaskExecutionStat
   if (stats.usageAttribution !== undefined && stats.usageAttribution !== "exclusive") return false;
   if (stats.legacyUsageOverlap !== undefined && typeof stats.legacyUsageOverlap !== "boolean") return false;
   if (typeof stats.startedAt !== "number" || !Number.isFinite(stats.startedAt)) return false;
+  if (stats.outputTiming !== undefined && (!isOutputTiming(stats.outputTiming)
+    || typeof stats.outputTokens !== "number" || stats.outputTiming.tokens > stats.outputTokens)) return false;
   const timing = stats.workTiming;
   if (timing !== undefined) {
     if (!timing || typeof timing !== "object" || Array.isArray(timing)) return false;
